@@ -10,6 +10,7 @@
 | `video-replication/` | 视频复刻 | 量硬数据、拆时间轴、选模板、写可执行提示词，复刻参考视频 |
 | `character-reference-sheet/` | 角色参考表 | 制作 FACE / BODY / HAIR 三张角色参考表，保持人物一致性 |
 | `muse-dispatch/` | 跨账号派活 | 总管派活质检、小号执行的工作台方案；含 `workbench/` 工作台代码与 `templates/` 小号接入模板 |
+| `original-audio-recreation/` | 保留原声二创 | 保留原声/同文案重配音、画面换人换景重做，按切点逐段拼接合成 |
 
 ## 使用说明
 
