@@ -9,7 +9,7 @@
 | `muse-hot-dance-director/` | 热舞导演 | 构图锁死、五锚点、节拍时间轴与抽帧验收，生成跳舞视频 |
 | `video-replication/` | 视频复刻 | 量硬数据、拆时间轴、选模板、写可执行提示词，复刻参考视频 |
 | `character-reference-sheet/` | 角色参考表 | 制作 FACE / BODY / HAIR 三张角色参考表，保持人物一致性 |
-| `muse-dispatch/` | 跨账号派活 | 总管派活质检、小号执行的工作台方案；完整代码见独立仓库 muse-dispatch-skill |
+| `muse-dispatch/` | 跨账号派活 | 总管派活质检、小号执行的工作台方案；含 `workbench/` 工作台代码与 `templates/` 小号接入模板 |
 
 ## 使用说明
 
