@@ -1,0 +1,5 @@
+name: "video_replication"
+title: "视频 1:1 复刻"
+description: "按量硬数据、拆时间轴、选模板、写可执行提示词的流程，用 Muse 复刻一条参考视频（默认女主角小雅），生成后实测规格并交付。用户说复刻这个视频时使用。"
+category: "Work and knowledge"
+include_in_prompt: true

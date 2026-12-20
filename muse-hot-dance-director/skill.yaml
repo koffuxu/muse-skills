@@ -1,0 +1,5 @@
+name: muse_hot_dance_director
+title: Muse 热舞短片导演
+description: Turn a reference image plus a one-line idea into a ready-to-generate 10-second vertical hot-dance video prompt with locked framing (head top 28%, shoe tips 90%), fixed low tripod, character anchors, beat timeline, phone-shot realism, restriction list, and post-generation frame-check acceptance. Use when the user wants a dance video, hot-dance clip, or beat-synced vertical short.
+category: Media
+include_in_prompt: false
