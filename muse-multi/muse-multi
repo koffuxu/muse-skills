@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""muse-multi: multi-account wrapper around muse-cli (0.3.34+).
+
+muse-cli itself is single-account: login cookies live in
+~/.config/muse-cli/cookies.txt, and `auth export` picks whichever browser
+profile has the newest hatch_sess expiry across ALL profiles. With several
+Muse accounts logged into different Chrome profiles that silently grabs the
+wrong account and clobbers the saved login.
+
+This wrapper fixes both halves:
+  * each account gets its own HOME (~/.muse-accounts/<name>), so muse-cli's
+    ~/.config/muse-cli (cookies/config/tokens/node_id) is fully isolated;
+  * `auth-export` reads cookies from ONE bound browser profile only
+    (monkeypatching muse_cli.browsers.cookie_stores), then verifies the
+    account identity via `muse-cli status` and quarantines the cookies if
+    the identity does not match the expected name.
+
+Usage:
+  muse-multi list                     accounts, homes, bound profiles
+  muse-multi profiles                 Chrome profiles + muse.ai login expiry
+  muse-multi add <name> --profile "Profile 2" [--browser chrome] [--expect f1]
+  muse-multi <name> auth-export       export login from the bound profile only
+  muse-multi <name> <muse-cli args>   run muse-cli as that account
+                                      e.g. muse-multi f1 status
+                                           muse-multi f1 send --wait 600 "..."
+                                           muse-multi m1 threads
+
+An account with no bound profile cannot auth-export (refused on purpose):
+re-exporting would grab whichever profile logged in most recently, which
+may be a different account. Bind a profile with `add` (re-adding updates
+the binding) to enable it.
+
+Requires the muse_cli package importable by this interpreter for
+auth-export (it monkeypatches muse_cli.browsers). If muse-cli was installed
+with uv, run this script with that tool's python, e.g.
+~/.local/share/uv/tools/muse-cli/bin/python muse-multi ...
+or point the shebang at it. Plain passthrough commands only exec muse-cli.
+"""
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+REAL_HOME = os.path.expanduser("~")
+REGISTRY = os.path.join(REAL_HOME, ".config", "muse-multi", "accounts.json")
+MUSE_CLI = os.path.join(REAL_HOME, ".local", "bin", "muse-cli")
+
+# No built-in accounts: register yours with `muse-multi add <name> ...`.
+# An account whose "home" is null uses the real HOME (the pre-existing
+# muse-cli login); every other account gets ~/.muse-accounts/<name>.
+DEFAULTS = {}
+
+
+def load_registry():
+    if os.path.exists(REGISTRY):
+        with open(REGISTRY) as fh:
+            return json.load(fh)
+    return json.loads(json.dumps(DEFAULTS))
+
+
+def save_registry(reg):
+    os.makedirs(os.path.dirname(REGISTRY), exist_ok=True)
+    fd = os.open(REGISTRY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(reg, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+
+
+def acct_home(acct):
+    home = acct.get("home")
+    return os.path.expanduser(home) if home else REAL_HOME
+
+
+def ensure_home(acct):
+    home = acct_home(acct)
+    if home == REAL_HOME:
+        return home
+    os.makedirs(os.path.join(home, ".config", "muse-cli"), exist_ok=True)
+    # Share the bits muse-cli may look up under HOME that are account-neutral:
+    # downloaded files land in the real Downloads, agent skills stay shared.
+    for name in ("Downloads", ".agents", ".bun"):
+        link = os.path.join(home, name)
+        target = os.path.join(REAL_HOME, name)
+        if os.path.exists(target) and not os.path.lexists(link):
+            os.symlink(target, link)
+    return home
+
+
+def run_cli(acct, args, capture=False):
+    env = dict(os.environ)
+    env["HOME"] = ensure_home(acct)
+    env["PATH"] = os.path.join(REAL_HOME, ".local", "bin") + ":" + env.get("PATH", "")
+    if capture:
+        return subprocess.run([MUSE_CLI] + args, env=env,
+                              capture_output=True, text=True, timeout=120)
+    os.execve(MUSE_CLI, [MUSE_CLI] + args, env)
+
+
+def identity_of(acct):
+    r = run_cli(acct, ["status"], capture=True)
+    try:
+        data = json.loads(r.stdout)
+        return data.get("identity", {}).get("name"), data.get("vm_id")
+    except (ValueError, AttributeError):
+        return None, None
+
+
+def cmd_list(reg):
+    for name, acct in reg.items():
+        home = acct_home(acct)
+        cookies = os.path.join(home, ".config", "muse-cli", "cookies.txt")
+        print(f"{name:8} home={home}")
+        print(f"{'':8} browser={acct.get('browser')} profile={acct.get('profile')!r} "
+              f"expect={acct.get('expect')!r} cookies={'yes' if os.path.exists(cookies) else 'NO'}")
+
+
+def cmd_profiles():
+    base = os.path.join(REAL_HOME, "Library", "Application Support",
+                        "Google", "Chrome")
+    for prof in sorted(os.listdir(base)):
+        if prof != "Default" and not prof.startswith("Profile "):
+            continue
+        email = ""
+        try:
+            with open(os.path.join(base, prof, "Preferences")) as fh:
+                info = json.load(fh).get("account_info") or [{}]
+            email = info[0].get("email", "")
+        except (OSError, ValueError, IndexError):
+            pass
+        sess = "no muse.ai login"
+        db_path = os.path.join(base, prof, "Network", "Cookies")
+        if not os.path.isfile(db_path):
+            db_path = os.path.join(base, prof, "Cookies")
+        if os.path.isfile(db_path):
+            with tempfile.TemporaryDirectory() as tmp:
+                copy = os.path.join(tmp, "Cookies")
+                shutil.copy(db_path, copy)
+                for suf in ("-wal", "-journal"):
+                    if os.path.exists(db_path + suf):
+                        shutil.copy(db_path + suf, copy + suf)
+                db = sqlite3.connect(copy)
+                rows = db.execute(
+                    "SELECT expires_utc FROM cookies WHERE name='hatch_sess' "
+                    "AND host_key IN ('muse.ai','.muse.ai')").fetchall()
+                db.close()
+            if rows:
+                exp = max(r[0] for r in rows) / 1e6 - 11644473600
+                state = "valid" if exp > time.time() else "EXPIRED"
+                sess = f"hatch_sess {state} until {time.strftime('%Y-%m-%d %H:%M', time.localtime(exp))}"
+        print(f"{prof:12} {email:28} {sess}")
+
+
+def cmd_add(reg, argv):
+    if not argv:
+        sys.exit("usage: muse-multi add <name> --profile \"Profile N\" "
+                 "[--browser chrome] [--expect NAME] [--home PATH]")
+    name, opts = argv[0], {}
+    it = iter(argv[1:])
+    for tok in it:
+        if tok in ("--profile", "--browser", "--expect", "--home"):
+            opts[tok[2:]] = next(it, None)
+        else:
+            sys.exit(f"unknown option {tok}")
+    acct = reg.get(name, {"home": f"~/.muse-accounts/{name}",
+                          "browser": "chrome", "profile": None,
+                          "expect": name})
+    acct.update({k: v for k, v in opts.items() if v is not None})
+    reg[name] = acct
+    save_registry(reg)
+    ensure_home(acct)
+    print(f"account {name}: home={acct_home(acct)} browser={acct['browser']} "
+          f"profile={acct['profile']!r} expect={acct['expect']!r}")
+
+
+def cmd_auth_export(name, acct):
+    profile, browser = acct.get("profile"), acct.get("browser") or "chrome"
+    if not profile:
+        sys.exit(
+            f"refusing auth-export for {name}: no browser profile bound.\n"
+            "muse-cli's own export picks the profile with the newest login "
+            "across all profiles, which would clobber this account's saved "
+            "login with a different account.\n"
+            f"Bind one first: muse-multi add {name} --profile \"Profile N\" "
+            "(see `muse-multi profiles`)")
+    # Import here so plain passthrough commands never pay for it, and so
+    # browsers.SUPPORT resolves against the REAL home (this process keeps
+    # the real HOME; only the muse-cli subprocess gets the account HOME).
+    from muse_cli import browsers
+    real_stores = browsers.cookie_stores
+    browsers.cookie_stores = lambda names=None: [
+        s for s in real_stores(names) if s[0] == browser and s[1] == profile]
+    try:
+        jar, source = browsers.read_cookies(browser)
+    except browsers.BrowserCookieError as e:
+        sys.exit(f"cookie export failed for {name} from {browser} "
+                 f"({profile}): {e}")
+    now = time.time()
+    if not any(c["name"] == "hatch_sess" and c.get("value")
+               and (float(c.get("expires") or 0) <= 0
+                    or float(c["expires"]) > now) for c in jar):
+        sys.exit(f"{source} has no valid hatch_sess; log in at muse.ai in "
+                 f"that profile first. Existing cookies left unchanged.")
+    home = ensure_home(acct)
+    cookies_file = os.path.join(home, ".config", "muse-cli", "cookies.txt")
+    os.makedirs(os.path.dirname(cookies_file), exist_ok=True)
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in jar:
+        dom = c["domain"]
+        lines.append("\t".join([
+            dom, "TRUE" if dom.startswith(".") else "FALSE",
+            c.get("path", "/"), "TRUE" if c.get("secure") else "FALSE",
+            str(int(c.get("expires", 0) or 0)), c["name"], c["value"]]))
+    if os.path.exists(cookies_file):
+        os.replace(cookies_file, cookies_file + ".bak")
+    # A stale token cache from a previous login must not shadow the new one.
+    tokens = os.path.join(os.path.dirname(cookies_file), "tokens.json")
+    if os.path.exists(tokens):
+        os.replace(tokens, tokens + ".bak")
+    fd = os.open(cookies_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    print(f"saved {len(jar)} muse.ai cookies for {name} from {source} "
+          f"to {cookies_file}")
+    ident, vm_id = identity_of(acct)
+    expect = acct.get("expect")
+    print(f"identity check: name={ident!r} vm_id={vm_id}")
+    if expect and (ident or "").lower() != expect.lower():
+        quarantine = cookies_file + f".mismatch-{int(now)}"
+        os.replace(cookies_file, quarantine)
+        sys.exit(f"identity mismatch: expected {expect!r}, got {ident!r}. "
+                 f"Cookies quarantined to {quarantine}; {name} NOT switched. "
+                 f"Check the profile binding (`muse-multi profiles`).")
+    print(f"{name} ready: muse-multi {name} status / send / threads ...")
+
+
+def main(argv):
+    reg = load_registry()
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    cmd = argv[0]
+    if cmd == "list":
+        cmd_list(reg)
+    elif cmd == "profiles":
+        cmd_profiles()
+    elif cmd == "add":
+        cmd_add(reg, argv[1:])
+    elif cmd in reg:
+        acct = reg[cmd]
+        rest = argv[1:]
+        if not rest:
+            sys.exit(f"usage: muse-multi {cmd} auth-export | <muse-cli args...>")
+        if rest[0] == "auth-export":
+            cmd_auth_export(cmd, acct)
+        else:
+            run_cli(acct, rest)
+    else:
+        sys.exit(f"unknown account/command {cmd!r}; accounts: "
+                 + ", ".join(reg) + " (or list/profiles/add)")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
